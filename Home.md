@@ -1,15 +1,5 @@
 # Tienda de tres capas sobre Docker Compose
 
-> Documento de la entrega para el Wiki del repositorio `IanDiaz05/distributedsystems`.
-> Compañeros de esta entrega:
-> [`INFORME-WIKI.md`](INFORME-WIKI.md) ·
-> [`tests/matriz-pruebas.md`](tests/matriz-pruebas.md) ·
-> [`pruebas/01-BASELINE-RENDIMIENTO.md`](pruebas/01-BASELINE-RENDIMIENTO.md) ·
-> [`pruebas/02-FAILOVER-PRESENTACION-APLICACION.md`](pruebas/02-FAILOVER-PRESENTACION-APLICACION.md) ·
-> [`pruebas/03-FAILOVER-DATOS.md`](pruebas/03-FAILOVER-DATOS.md) ·
-> [`pruebas/04-CHAOS-ENGINEERING.md`](pruebas/04-CHAOS-ENGINEERING.md) ·
-> [`pruebas/05-OBSERVABILIDAD.md`](pruebas/05-OBSERVABILIDAD.md)
-
 ---
 
 ## 1. Visión general
