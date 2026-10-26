@@ -28,107 +28,76 @@ Además del stack principal existen dos piezas auxiliares:
 ## 2. Diagrama de Arquitectura
 
 ```mermaid
-flowchart TB
-    cliente["Navegador / cliente HTTP"]
+flowchart LR
+    browser["Navegador"]
 
-    subgraph PRESENT["Capa de presentación · red edge 172.30.0.0/24"]
-        entry["⚠ presentation-entry<br/>HAProxy · publica el puerto 80 del host<br/>punto de entrada único"]
-        vipP(["VIP presentación 172.30.0.250<br/>Keepalived VRRP (master + backup)"])
-        plbM["presentation-lb-master<br/>HAProxy · 172.30.0.11"]
-        plbB["presentation-lb-backup<br/>HAProxy · 172.30.0.12"]
-        web1["web1 · Nginx<br/>webnode1"]
-        web2["web2 · Nginx<br/>webnode2"]
-        web3["web3 · Nginx<br/>webnode3"]
+    subgraph presentation["Capa de presentación · red edge"]
+        entry["presentation-entry<br/>HAProxy · publica puerto 80"]
+        pVip(["VIP presentación<br/>172.30.0.250 · Keepalived"])
+        pMaster["presentation-lb-master<br/>HAProxy"]
+        pBackup["presentation-lb-backup<br/>HAProxy"]
+        web["Nginx · 3 instancias<br/>sitios web"]
+
+        entry --> pVip
+        pVip -->|"activo"| pMaster
+        pVip -.->|"respaldo / failover"| pBackup
+        pMaster -->|"balanceo + health checks"| web
+        pBackup -.->|"respaldo"| web
     end
 
-    subgraph APPNET["Capa de aplicación · red application 172.31.0.0/24 (interna)"]
-        vipA(["VIP aplicación 172.31.0.250<br/>Keepalived VRRP (master + backup)"])
-        albM["application-lb-master<br/>HAProxy · 172.31.0.11"]
-        albB["application-lb-backup<br/>HAProxy · 172.31.0.12"]
-        app1["API app1<br/>Node.js stateless"]
-        app2["API app2<br/>Node.js stateless"]
-        app3["API app3<br/>Node.js stateless"]
+    subgraph application["Capa de aplicación · red interna"]
+        aVip(["VIP aplicación<br/>172.31.0.250 · Keepalived"])
+        aMaster["application-lb-master<br/>HAProxy"]
+        aBackup["application-lb-backup<br/>HAProxy"]
+        app["API Node.js · 3 instancias"]
+
+        aVip -->|"activo"| aMaster
+        aVip -.->|"respaldo / failover"| aBackup
+        aMaster -->|"balanceo + health checks"| app
+        aBackup -.->|"respaldo"| app
     end
 
-    subgraph DATA["Capa de datos · red database (interna) · 3 × réplicas por almacén"]
-        subgraph SQL["Catálogo · MariaDB Galera"]
-            sqlproxy["⚠ galera-proxy<br/>HAProxy SQL · health check cada 3 s<br/>preferencia: galera1"]
-            g1["galera1<br/>(bootstrap · preferente)"]
-            g2["galera2"]
-            g3["galera3"]
-        end
+    subgraph data["Capa de datos · red interna"]
+        redis["Redis · 3 instancias<br/>1 master + 2 réplicas<br/>caché descartable"]
+        sentinel["Redis Sentinel · 3 instancias<br/>quorum 2 · detecta y promueve master"]
+        sqlProxy["galera-proxy<br/>HAProxy SQL · selección de nodo sano"]
+        galera["MariaDB Galera · 3 nodos<br/>catálogo · replicación síncrona · quorum 2/3"]
+        mongo["MongoDB replica set store-rs · 3 miembros<br/>1 PRIMARY + 2 SECONDARY · reseñas"]
+        keyfile["mongodb-keyfile<br/>genera la clave compartida de autenticación"]
+        mongoInit["mongodb-init<br/>configura / valida el replica set"]
+        catalogInit["catalog-init<br/>inicializa esquema y datos de la aplicación"]
 
-        subgraph MONGO["Reseñas · MongoDB replica set store-rs"]
-            mp["mongodb · PRIMARY<br/>lecturas fuertes"]
-            ms2["mongodb2 · SECONDARY"]
-            ms3["mongodb3 · SECONDARY"]
-        end
-
-        subgraph CACHE["Caché · Redis + Sentinel (descartable)"]
-            redM["redis · MASTER<br/>catálogo, TTL 60 s"]
-            redS2["redis2 · réplica"]
-            redS3["redis3 · réplica"]
-            sents["3 × Redis Sentinel<br/>quorum 2 · descubrimiento de master"]
-        end
+        sentinel -.->|"supervisa y promueve réplicas"| redis
+        sqlProxy -->|"preferencia y failover"| galera
+        keyfile -.->|"clave compartida, solo lectura"| mongo
+        mongoInit -.->|"inicialización"| mongo
+        catalogInit -.->|"esquema del catálogo"| galera
+        catalogInit -.->|"índices y reseñas iniciales"| mongo
     end
 
-    nagios["Nagios · :8088<br/>solo comprueba (no notifica)"]
+    nagios["Nagios<br/>monitorización · puerto 8088"]
 
-    ley["<b>Leyenda</b><br/>───→ tráfico real<br/>- - → conmutación / respaldo<br/>◄──► replicación<br/>⚠ punto único de fallo (SPOF)<br/>round-robin: cada petición a un nodo distinto"]
+    browser -->|"HTTP :80"| entry
+    web -->|"solicitudes /api"| aVip
+    app -->|"consulta / invalida caché"| redis
+    app -->|"descubre el master"| sentinel
+    app -->|"consultas del catálogo"| sqlProxy
+    app -->|"lectura y escritura de reseñas"| mongo
 
-    cliente -->|"HTTP :80"| entry
-    entry -->|"reenvía a la VIP"| vipP
-    vipP -->|"VRRP: master activo"| plbM
-    vipP -.->|"VRRP: el backup toma la VIP si el master cae (≈2–4 s)"| plbB
+    nagios -.->|"comprobaciones"| pMaster
+    nagios -.-> aMaster
+    nagios -.-> web
+    nagios -.-> app
+    nagios -.-> galera
+    nagios -.-> mongo
+    nagios -.-> redis
 
-    plbM -->|"round-robin + health check"| web1
-    plbM -->|"round-robin"| web2
-    plbM -->|"round-robin"| web3
-    plbB -.->|"respaldo del balanceo"| web1
-    plbB -.-> web2
-    plbB -.-> web3
-
-    web1 & web2 & web3 -->|"proxy de /api hacia la VIP de aplicación"| vipA
-    vipA -->|"VRRP: master activo"| albM
-    vipA -.->|"VRRP: failover al backup"| albB
-
-    albM -->|"round-robin + health check /health"| app1
-    albM -->|"round-robin"| app2
-    albM -->|"round-robin"| app3
-    albB -.->|"respaldo del balanceo"| app1
-    albB -.-> app2
-    albB -.-> app3
-
-    app1 & app2 & app3 -->|"caché del catálogo"| redM
-    app1 & app2 & app3 -->|"descubrimiento de master"| sents
-    app1 & app2 & app3 -->|"SELECT / INSERT del catálogo"| sqlproxy
-    app1 & app2 & app3 -->|"reseñas: lectura en primario, escritura majority"| mp
-
-    sqlproxy -->|"3 nodos, umbral: Primary + Synced"| g1
-    sqlproxy -.->|"failover a nodo sano"| g2
-    sqlproxy -.->|"failover a nodo sano"| g3
-    g1 <-->|"replicación Galera · quorum 2/3"| g2
-    g2 <--> g3
-    g3 <--> g1
-
-    mp -->|"replicación · mayoría 2/3"| ms2
-    mp -->|"replicación"| ms3
-
-    redM -->|"replicación asíncrona"| redS2
-    redM --> redS3
-    sents -.->|"monitorizan y promueven al master"| redM
-
-    nagios -.->|"comprobaciones"| PRESENT
-    nagios -.->|"comprobaciones"| APPNET
-    nagios -.->|"comprobaciones"| DATA
-
-    ley -.-> PRESENT
-
-    classDef spof fill:#fff1f0,stroke:#cf1322,stroke-width:2px;
-    classDef note fill:#fffbe6,stroke:#d4b106,stroke-dasharray: 5 5;
-    class entry,sqlproxy spof;
-    class ley note;
+    classDef entryStyle fill:#fff1f0,stroke:#cf1322,stroke-width:2px;
+    classDef addedStyle fill:#e6f4ff,stroke:#1677ff,stroke-width:1px;
+    class entry entryStyle;
+    class sentinel,sqlProxy,keyfile,mongoInit,catalogInit addedStyle;
 ```
+
 ---
 
 
