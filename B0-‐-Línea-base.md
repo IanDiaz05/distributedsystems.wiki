@@ -6,11 +6,18 @@
 
 ## T00 — Salud y round-robin
 
-La API respondió `{"status":"ok","cache":"available"}`. Las cabeceras `X-Request-Trace` mostraron rotación entre `webnode1/2/3` y `app1/2/3`. También respondieron los endpoints del catálogo y de reseñas. La captura de Nagios corresponde a la vista Service Detail sin estados CRITICAL.
+Se consultó la portada de la tienda y el endpoint de salud, y se repitieron solicitudes para observar las cabeceras de trazabilidad. La API indicó estado correcto y caché disponible. Las cabeceras `X-Request-Trace` recorrieron `webnode2`, `webnode3` y `webnode1`, y también rotaron las APIs `app1`, `app2` y `app3`. Las consultas al catálogo y a las reseñas devolvieron contenido. En Nagios se capturó la vista Service Detail sin estados CRITICAL.
 
 ![Tienda online](https://raw.githubusercontent.com/IanDiaz05/distributedsystems/main/docs/tests/evidencias/img/T00-salud-1.png)
 
 ![Estado inicial de Nagios](https://raw.githubusercontent.com/IanDiaz05/distributedsystems/main/docs/tests/evidencias/img/T00-salud-2.png)
+
+## Comparación técnica de la evidencia JSON
+
+| Dato registrado | Resultado |
+|---|---|
+| `status` de `/api/health` | `ok` |
+| `cache` de `/api/health` | `available` |
 
 ## Análisis
 
