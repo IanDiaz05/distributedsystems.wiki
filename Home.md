@@ -1,139 +1,55 @@
-# Tienda de tres capas sobre Docker Compose
+# Distributed Systems — Tienda Distribuida en K3s con GitOps, Mensajería, Observabilidad y Seguridad
+
+**Repositorio:** [`IanDiaz05/distributedsystems`](https://github.com/IanDiaz05/distributedsystems) (fork evolucionado desde [`tuxtter/distributedsystems`](https://github.com/tuxtter/distributedsystems))  
+**Autores:** Ian Diaz (`230301007`) · Gustavo Gama (`230300791`)
 
 ---
 
-## 1. Visión general
+## 1. Presentación general
 
-Es **una tienda online de tres capas** (presentación, aplicación, datos) desplegada
-como un único proyecto de **Docker Compose en un solo host**. El proyecto
-`distributed-three-tier` define **32 servicios**: **29 contenedores en ejecución**
-más **3 trabajos de inicialización** que terminan con estado `Exited (0)`
-(`catalog-init`, `mongodb-init`, `mongodb-keyfile`).
+Este proyecto implementa una **tienda online distribuida** diseñada para demostrar tolerancia a fallos, alta disponibilidad, entrega continua mediante GitOps, procesamiento asíncrono orientado a eventos, observabilidad distribuida y seguridad en profundidad.
 
-El objetivo académico es demostrar **redundancia a nivel de proceso y failover
-detectable**, no alta disponibilidad del host: cada componente crítico aparece
-duplicado o triplicado dentro del mismo motor Docker, con mecanismos de detección
-y conmutación (VIP VRRP, health checks de HAProxy, quorum de Galera, mayoría de
-MongoDB, quorum de Sentinel).
+El sistema nació como un entorno académico de tres capas sobre **Docker Compose** en un único host (`docker-compose.yml`, 32 servicios con HAProxy, Keepalived y Nagios) y evolucionó hacia una **plataforma productiva en Kubernetes (K3s v1.37)** desplegada sobre un clúster físico de **3 nodos conectados por Tailscale** (`store-k3s`), manteniendo Docker Compose como entorno local de desarrollo.
 
-Además del stack principal existen dos piezas auxiliares:
+---
 
-| Pieza | Puerto | Función |
+## 2. Capacidades principales actuales
+
+| Área | Implementación actual en el repositorio | Documentación detallada |
 |---|---|---|
-| `nagios` (servicio del stack) | `8088 → 80` | Comprobaciones de estado de todos los servicios |
-| `resilience-lab/` (proyecto Compose separado) | `8090` | Panel de pruebas: ApacheBench, Siege, JMeter y Chaos Monkey. Se conecta a la red `distributed-three-tier_edge` |
+| **Orquestación e IaC** | Clúster K3s de 3 nodos (`desktop`, `debian`, `workstation-8gb`), almacenamiento replicado Longhorn (`store-replicated`) y módulos Terraform (`infra/terraform/`) | [Arquitectura](Arquitectura) · [Tecnologías](Tecnologias) |
+| **GitOps y CI/CD** | FluxCD v2.10.1 (`clusters/dev`, `clusters/prod`), cifrado SOPS/Age, automatización de imágenes en GHCR y workflows de GitHub Actions (`ci.yml`, `release.yml`, `terraform.yml`) | [Nuevas implementaciones](Nuevas-implementaciones) |
+| **Presentación y API** | Frontend Nginx no privilegiado con módulo OpenTelemetry (`store-web`), API Node.js 22 ESM (`store-catalog-api`) con probes `/healthz` y `/readyz` | [Frontend y UI/UX](Frontend-y-UI-UX) · [Backend y API](Backend-y-API) |
+| **Mensajería asíncrona** | Clúster RabbitMQ de 3 réplicas con *quorum queues* y Dead-Letter Queues + microservicio `worker/` (`store-worker`) con idempotencia y protección *cache stampede* | [Backend y API](Backend-y-API) · [Nuevas implementaciones](Nuevas-implementaciones) |
+| **Capa de datos HA** | Operadores Kubernetes para MariaDB Galera (3 nodos + MaxScale), MongoDB ReplicaSet `store-rs` (3 miembros) y Redis Sentinel `catalog-cache` (3+3) | [Base de datos](Base-de-datos) |
+| **Observabilidad** | Instrumentación end-to-end con OpenTelemetry (navegador, Nginx, API, Worker) + stack Grafana LGTM (Loki, Grafana, Tempo, Mimir) y OTel Collector (Gateway + Agent) | [Nuevas implementaciones](Nuevas-implementaciones) · [Mejoras técnicas](Mejoras-tecnicas) |
+| **Seguridad y auditoría** | PKI interna con `cert-manager`, TLS en Traefik, *rate limiting* y cabeceras HTTP, `NetworkPolicy` *default-deny* y SIEM Wazuh 4.9.2 (`indexer`, `manager`, `dashboard`, `agent`) | [Arquitectura](Arquitectura) · [Mejoras técnicas](Mejoras-tecnicas) |
+| **Resiliencia y operación** | Scripts de chaos engineering (`scripts/chaos/`), 6 runbooks operativos (`docs/runbooks/`) y pruebas unitarias/CI | [Pruebas](Pruebas) |
 
 ---
 
-## 2. Diagrama de Arquitectura
+## 3. Mapa de navegación de la Wiki
 
-```mermaid
-flowchart LR
-    browser["Navegador"]
-
-    subgraph presentation["Capa de presentación · red edge"]
-        entry["presentation-entry<br/>HAProxy · publica puerto 80"]
-        pVip(["VIP presentación<br/>172.30.0.250 · Keepalived"])
-        pMaster["presentation-lb-master<br/>HAProxy"]
-        pBackup["presentation-lb-backup<br/>HAProxy"]
-        web["Nginx · 3 instancias<br/>sitios web"]
-
-        entry --> pVip
-        pVip -->|"activo"| pMaster
-        pVip -.->|"respaldo / failover"| pBackup
-        pMaster -->|"balanceo + health checks"| web
-        pBackup -.->|"respaldo"| web
-    end
-
-    subgraph application["Capa de aplicación · red interna"]
-        aVip(["VIP aplicación<br/>172.31.0.250 · Keepalived"])
-        aMaster["application-lb-master<br/>HAProxy"]
-        aBackup["application-lb-backup<br/>HAProxy"]
-        app["API Node.js · 3 instancias"]
-
-        aVip -->|"activo"| aMaster
-        aVip -.->|"respaldo / failover"| aBackup
-        aMaster -->|"balanceo + health checks"| app
-        aBackup -.->|"respaldo"| app
-    end
-
-    subgraph data["Capa de datos · red interna"]
-        redis["Redis · 3 instancias<br/>1 master + 2 réplicas<br/>caché descartable"]
-        sentinel["Redis Sentinel · 3 instancias<br/>quorum 2 · detecta y promueve master"]
-        sqlProxy["galera-proxy<br/>HAProxy SQL · selección de nodo sano"]
-        galera["MariaDB Galera · 3 nodos<br/>catálogo · replicación síncrona · quorum 2/3"]
-        mongo["MongoDB replica set store-rs · 3 miembros<br/>1 PRIMARY + 2 SECONDARY · reseñas"]
-        keyfile["mongodb-keyfile<br/>genera la clave compartida de autenticación"]
-        mongoInit["mongodb-init<br/>configura / valida el replica set"]
-        catalogInit["catalog-init<br/>inicializa esquema y datos de la aplicación"]
-
-        sentinel -.->|"supervisa y promueve réplicas"| redis
-        sqlProxy -->|"preferencia y failover"| galera
-        keyfile -.->|"clave compartida, solo lectura"| mongo
-        mongoInit -.->|"inicialización"| mongo
-        catalogInit -.->|"esquema del catálogo"| galera
-        catalogInit -.->|"índices y reseñas iniciales"| mongo
-    end
-
-    nagios["Nagios<br/>monitorización · puerto 8088"]
-
-    browser -->|"HTTP :80"| entry
-    web -->|"solicitudes /api"| aVip
-    app -->|"consulta / invalida caché"| redis
-    app -->|"descubre el master"| sentinel
-    app -->|"consultas del catálogo"| sqlProxy
-    app -->|"lectura y escritura de reseñas"| mongo
-
-    nagios -.->|"comprobaciones"| pMaster
-    nagios -.-> aMaster
-    nagios -.-> web
-    nagios -.-> app
-    nagios -.-> galera
-    nagios -.-> mongo
-    nagios -.-> redis
-
-    classDef entryStyle fill:#fff1f0,stroke:#cf1322,stroke-width:2px;
-    classDef addedStyle fill:#e6f4ff,stroke:#1677ff,stroke-width:1px;
-    class entry entryStyle;
-    class sentinel,sqlProxy,keyfile,mongoInit,catalogInit addedStyle;
-```
+### Documentación de la plataforma actual
+1. **[Arquitectura](Arquitectura):** Topología de 3 nodos, namespaces, flujo de tráfico, almacenamiento y comparación Compose vs. K3s.
+2. **[Tecnologías](Tecnologias):** Inventario técnico y versiones de infraestructura, operadores, runtime y librerías.
+3. **[Nuevas implementaciones](Nuevas-implementaciones):** Detalle de las fases migradas (Terraform, FluxCD, RabbitMQ + Worker, OTel + LGTM, Wazuh, Chaos y Runbooks) y brechas pendientes.
+4. **[Mejoras técnicas](Mejoras-tecnicas):** Optimizaciones de resiliencia en datos, correcciones de estabilización en K3s/Wazuh/LGTM/CI y decisiones técnicas.
+5. **[Frontend y UI/UX](Frontend-y-UI-UX):** Interfaz de catálogo, API Explorer, trazas visuales, módulo `ngx_otel_module` y telemetría de navegador.
+6. **[Backend y API](Backend-y-API):** Endpoints de `application/`, arquitectura del nuevo servicio `worker/` y topología de colas RabbitMQ.
+7. **[Base de datos](Base-de-datos):** Esquema SQL, colección MongoDB, políticas de caché Redis y configuración de operadores en `data-tier`.
+8. **[Pruebas](Pruebas):** Resultados observados en pruebas unitarias, validaciones de CI, scripts de failover en Kubernetes y estado actual.
+9. **[Historial de cambios](Historial-de-cambios):** Cronología verificada desde el fork base hasta los últimos ajustes en `main` (`5161baf`).
 
 ---
 
+## 4. Documentación histórica de la línea base (Docker Compose)
 
-## 3. Infraestructura como código (IaC)
+Se conservan íntegras las páginas de pruebas ejecutadas sobre la arquitectura original de **32 servicios en Docker Compose** (antes de la migración a Kubernetes):
 
-Todo el sistema es reproducible a partir de archivos versionados; no hay
-configuración manual dentro de los contenedores.
-
-| Archivo / carpeta | Qué controla |
-|---|---|
-| `docker-compose.yml` | Los 32 servicios, 3 redes, 13 volúmenes, healthchecks y dependencias de arranque |
-| `.env` (desde `.env.example`) | Credenciales y parámetros (fuera del control de versiones) |
-| `haproxy/*.cfg` | 5 balanceadores: entry, presentación maestro/respaldo, aplicación maestro/respaldo |
-| `database/galera-proxy/` | Imagen y script de comprobación SQL externa de Galera |
-| `keepalived/` | Dockerfile + configuración VRRP de cada par (master/backup, presentación/aplicación) |
-| `web/nginx.conf`, `web/site1-3/` | Configuración y contenidos de los 3 Nginx |
-| `application/` | API Node.js, `init-db.js`, pruebas `node --test application/data-ha.test.js` |
-| `database/catalog.sql` | Esquema y datos de muestra del catálogo |
-| `mongodb/init-replica.js` | Inicialización idempotente del replica set |
-| `redis/start-node.sh`, `redis/start-sentinel.sh` | Arranque con detección de rol master/réplica/sentinel |
-| `nagios/architecture.cfg` | Comprobaciones de Nagios (sin notificaciones) |
-| `resilience-lab/` | Proyecto Compose del laboratorio de pruebas |
-| `DATA-HA.md`, `docs/START-DOWN.md` | Decisiones de disponibilidad de datos y arranque/parada ordenada |
-
----
-
-## 4. Modelo de redundancia
-
-| Componente | Mecanismo | Qué tolera | Qué **no** tolera |
-|---|---|---|---|
-| Balanceadores (×2 por capa) | VIP VRRP + health checks HAProxy | Caída del HAProxy maestro (VIP al backup en pocos segundos) | Caída de los dos LB a la vez; pérdida del host |
-| Nginx (×3) | Round-robin con health check; `X-Request-Trace` lo demuestra | 1 o 2 nodos caídos (T10/T11) | Pérdida de los tres; saturación (ver curva de T03) |
-| APIs (×3) | Estado stateless detrás del LB | 1 o 2 APIs caídas (T12) | — |
-| Galera (×3) | Quorum 2/3 + `galera-proxy` con comprobación SQL cada 3 s | 1 nodo caído con quorum conservado (T14/T15) | 2 nodos caídos (pierde quorum); caída del propio `galera-proxy` (SPOF) |
-| MongoDB (×3) | Mayoría 2/3, elección automática de primario | Caída del primario con elección (T16) | 2 miembros caídos: sin primario, escrituras fallan visiblemente (T17) |
-| Redis (×3) + Sentinel (×3) | Quorum 2, promoción automática | Caída del master (T18) o de un Sentinel (T19) | Pérdida total de la caché es aceptable por diseño: es descartable |
-| Nagios (×1) | Comprobaciones periódicas | — | Es único y **no notifica**; solo comprueba (T25) |
-
-
+* [B0 ‐ Línea base](B0-%E2%80%90-L%C3%ADnea-base) — Verificación inicial de salud y balanceo *round-robin* (`T00`).
+* [B1 ‐ Rendimiento](B1-%E2%80%90-Rendimiento) — Pruebas de carga con ApacheBench, Siege y JMeter (`T01`–`T04`).
+* [B2 ‐ Failovers presentación y aplicación](B2-%E2%80%90-Failovers-presentaci%C3%B3n-y-aplicaci%C3%B3n) — Caída de HAProxy, Keepalived, Nginx y APIs (`T07`–`T13`).
+* [B3 ‐ Failovers datos](B3-%E2%80%90-Failovers-datos) — Fallos en MariaDB Galera, MongoDB y Redis (`T14`–`T19`).
+* [B4 ‐ Chaos Engineering](B4-%E2%80%90-Chaos-Engineering) — Escenarios de caos aleatorios en Compose (`T20`–`T24`).
+* [B5 ‐ Observabilidad](B5-%E2%80%90-Observabilidad) — Detección mediante Nagios e historial del panel (`T25`–`T26`).
